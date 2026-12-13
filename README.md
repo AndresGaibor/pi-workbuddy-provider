@@ -1,5 +1,14 @@
 # pi-workbuddy-provider
 
+This fork adds a WorkBuddy status line in interactive OMP. Clone the fork and run
+`omp plugin link .` from the checkout instead of installing the upstream package.
+
+`WB · avg 30.0 tok/s · TTFT 0.50s · ↑20 ↓60` shows the last assistant response.
+Generation speed excludes time to first token (TTFT). While streaming, `≈` means
+an estimate of one token per four UTF-16 units of text, reasoning and tool arguments.
+Final counts use provider usage when available. Input includes cache reads and writes;
+`—` means unavailable. Estimates never change billing or conversation history.
+
 A provider plugin for [oh-my-pi](https://github.com/oh-my-pi) (`omp`) that serves the free models on WorkBuddy / CodeBuddy's own gateway, straight to omp — with native streaming, tool calls, reasoning and images.
 
 It talks to `https://www.codebuddy.ai/v2/chat/completions` (or the `.cn` / `workbuddy.ai` hosts) using the session you sign in with. The plugin does not bundle the desktop app, and no longer needs it running: browser sign-in writes to the plugin's own credential store.

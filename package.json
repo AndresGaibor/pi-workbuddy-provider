@@ -16,14 +16,15 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blaj-max/pi-workbuddy-provider.git"
+    "url": "git+https://github.com/AndresGaibor/pi-workbuddy-provider.git"
   },
-  "homepage": "https://github.com/blaj-max/pi-workbuddy-provider#readme",
+  "homepage": "https://github.com/AndresGaibor/pi-workbuddy-provider#readme",
   "bugs": {
-    "url": "https://github.com/blaj-max/pi-workbuddy-provider/issues"
+    "url": "https://github.com/AndresGaibor/pi-workbuddy-provider/issues"
   },
   "files": [
     "index.ts",
+    "metrics.ts",
     "ocfree.ts",
     "oauth.ts",
     "vault.ts",

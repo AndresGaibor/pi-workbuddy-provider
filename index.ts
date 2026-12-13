@@ -56,6 +56,7 @@ import { AssistantMessageEventStream, streamSimple as piStreamSimple } from "@oh
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent"
 
 import { registerOcfreeProvider } from "./ocfree"
+import { registerMetrics } from "./metrics"
 import { awaitLogin, baseForDomain, loginBase, openBrowser, startLogin, type LoginBase } from "./oauth"
 import {
 	accountId,
@@ -1030,10 +1031,13 @@ export default function workbuddyProviderExtension(pi: ExtensionAPI): void {
 	// OpenAI-compatible endpoint, with a minted session id cached once (see
 	// ocfree.ts).
 	registerOcfreeProvider(pi)
+	registerMetrics(pi)
 	pi.registerProvider(PROVIDER_NAME, {
 		baseUrl: "https://www.codebuddy.ai/v2",
 		api: CUSTOM_API,
 		streamSimple: makeStreamSimple(),
+		// Make the provider selectable in OMP. Only the vault supplies HTTP credentials.
+		apiKey: NO_AUTH_SENTINEL,
 		authHeader: false,
 		fetchDynamicModels: async () => {
 			try {
