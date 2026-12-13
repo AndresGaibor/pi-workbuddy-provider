@@ -1,7 +1,7 @@
 {
   "name": "pi-workbuddy-provider",
   "version": "0.1.0",
-  "description": "WorkBuddy / CodeBuddy provider for oh-my-pi: free-model discovery, browser sign-in without the desktop app, and multi-account failover.",
+  "description": "WorkBuddy / CodeBuddy provider for oh-my-pi with free and credit-backed chat models.",
   "type": "module",
   "license": "MIT",
   "author": "Hadi Abbasi",
@@ -24,6 +24,7 @@
   },
   "files": [
     "index.ts",
+    "credits.ts",
     "ocfree.ts",
     "oauth.ts",
     "vault.ts",

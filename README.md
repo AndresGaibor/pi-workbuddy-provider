@@ -3,7 +3,11 @@
 This fork keeps WorkBuddy selectable in OMP and uses the native status bar.
 Clone the fork and run `omp plugin link .` from the checkout.
 
-A provider plugin for [oh-my-pi](https://github.com/oh-my-pi) (`omp`) that serves the free models on WorkBuddy / CodeBuddy's own gateway, straight to omp — with native streaming, tool calls, reasoning and images.
+A provider plugin for [oh-my-pi](https://github.com/oh-my-pi) (`omp`) for WorkBuddy / CodeBuddy chat models with native streaming, tool calls, reasoning and images.
+
+**Billing:** Select `workbuddy/credits-x0.03-hy4flash` (example) to spend the active account's existing credits. The `x` value is a catalog multiplier, **not** a fixed cost per message. Actual usage depends on tokens and context. OMP's USD estimate can show “free” because there is no USD conversion; the `credits-` prefix is authoritative, including for scripts and agent selections. Avoid wildcards if you only want free models.
+
+Every request checks the live catalog. Free IDs stay unprefixed and cannot silently become paid. Paid IDs require a matching rate and a positive, freshly verified personal balance. No paid account fallback, purchases or top-ups. The check does not reserve funds: WorkBuddy enforces the final deduction, including concurrent use. See [WorkBuddy credits](https://www.workbuddy.ai/docs/workbuddy/credits).
 
 It talks to `https://www.codebuddy.ai/v2/chat/completions` (or the `.cn` / `workbuddy.ai` hosts) using the session you sign in with. The plugin does not bundle the desktop app, and no longer needs it running: browser sign-in writes to the plugin's own credential store.
 
@@ -26,10 +30,11 @@ If you are already restricted, the only paths are the upstream's appeal flow (th
 ## Install
 
 ```bash
-omp plugin install pi-workbuddy-provider
+git clone https://github.com/AndresGaibor/pi-workbuddy-provider.git
+omp plugin link ./pi-workbuddy-provider
 ```
 
-Then start omp. The `workbuddy` provider appears in the model picker with the models that are free *right now* (base price `x0.00` or an active factor-0 promotion), and a `zen` provider for the OpenCode Zen free ids.
+Start OMP, run `/workbuddy-refresh`, then search for `workbuddy` in `/model`. The bundled `zen` provider is separate.
 
 To install from a checkout instead:
 
@@ -56,7 +61,7 @@ If WorkBuddy is already signed in on this machine, that session is picked up aut
 /workbuddy-accounts
 ```
 
-lists stored accounts and lets you pick the one requests try first. Each request starts on the active account and, if the upstream says the *account* is the problem, moves down the list:
+lists stored accounts and lets you pick the active one. Only free requests may try another account, after confirming the model is free there too:
 
 | failure | behavior |
 |---|---|
@@ -67,7 +72,7 @@ lists stored accounts and lets you pick the one requests try first. Each request
 
 A failed account is cooled down locally for the window the gateway names (or 15 min for a bare 429, 6 h for no credits). Cooldowns are in memory: restarting omp tries everyone again. The warning written to omp's log names which account failed and which one takes over.
 
-Only the *active* account's token is used for catalog reads (`/v3/config`), so promoted/free models always match the account that will serve the turn.
+The picker uses the active account's catalog. Refresh after switching accounts.
 
 ## Commands
 
@@ -75,13 +80,14 @@ Only the *active* account's token is used for catalog reads (`/v3/config`), so p
 |---|---|
 | `/workbuddy-login [cn\|codebuddy\|global\|URL]` | browser sign-in; adds an account and makes it active |
 | `/workbuddy-accounts` | list accounts, switch the active one |
-| `/workbuddy-refresh` | re-pull the free-model list (promotions rotate server-side) |
+| `/workbuddy-refresh` | refresh chat models, promotions and multipliers in `/model` |
+| `/workbuddy-usage` | show available, used and frozen personal credits for the active account |
 
 ## What it does
 
 - **Direct pipe.** `streamSimple` delegates to pi-ai's own `openai-completions` streamer, so tool calls, reasoning replay, retries and SSE parsing are not reimplemented here.
 - **Client identity.** Requests carry the desktop client's headers (`X-IDE-Name: WorkBuddy`, `X-Product-Version`, conversation/trace ids per request) because the gateway rejects the bare OpenAI shape.
-- **Free models only.** `/v3/config` is filtered to models whose base price is `x0.00` or that an active factor-0 promotion covers. A saved list stands in for up to 24 h when the catalog is temporarily unreachable, and says so in the log.
+- **Chat models.** Only tool-capable entries with known pricing or a free promotion are listed. A cached catalog is for display only and cannot authorize a request.
 - **Thinking surface.** Each model's declared efforts (`low`/`high`/`max`, or the legacy single level) become omp's effort picker; `requiresEffort` is set only when the catalog explicitly says thinking cannot be turned off.
 - **Context budget.** The catalog's own `contextWindow.defaultLength` is used when published, not the larger validation ceiling — the gateway's upstream clock rejects very large cold-cache prompts with a 500 before that ceiling matters.
 - **`max_tokens` always sent.** Without it the gateway reserves an implicit output budget and rejects long prompts with `400 11133`.
@@ -100,7 +106,7 @@ Only the *active* account's token is used for catalog reads (`/v3/config`), so p
 | `OCFREE_OPENCODE_BIN` | `opencode` binary for the Zen session mint |
 | `OPENCODE_API_KEY` | Zen key; otherwise omp's stored `opencode-zen` credential is used |
 
-Free-model discovery is refreshed on omp startup with a 24 h cache. omp stores the resulting list in `~/.omp/agent/models.db`; if a plugin change is not visible after a restart, delete the `workbuddy` row from that table and start omp once.
+If the picker is stale after restarting OMP, run `/workbuddy-refresh`.
 
 ## Uninstall
 

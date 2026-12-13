@@ -11,8 +11,7 @@
  *      The app process itself is not required: the file is the whole contract,
  *      and the plugin refreshes it in place when the token lapses.
  *   2. Fetches /v3/config with the WorkBuddy client identity to get the live
- *      model catalog + modelPromotions, and keeps only the models that are
- *      actually FREE (base price x0.00 or an active factor-0 promotion).
+ *      catalog and distinguish free models from credit-backed selections.
  *      omp refreshes the list through its model cache at startup (24 h TTL);
  *      /workbuddy-refresh re-pulls on demand.
  *   3. Registers the "workbuddy" provider whose streamSimple delegates to
@@ -56,6 +55,7 @@ import { AssistantMessageEventStream, streamSimple as piStreamSimple } from "@oh
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent"
 
 import { registerOcfreeProvider } from "./ocfree"
+import { authorize, balance, listing, parseCredits } from "./credits"
 import { awaitLogin, baseForDomain, loginBase, openBrowser, startLogin, type LoginBase } from "./oauth"
 import {
 	accountId,
@@ -472,17 +472,23 @@ interface WbPromotion {
 
 let catalogCache: { at: number; models: WbCatalogModel[]; freeIds: string[] } = { at: 0, models: [], freeIds: [] }
 
-function parseCredits(v: unknown): number | null {
-	if (typeof v !== "string") return null
-	const m = /^x([0-9]+(?:\.[0-9]+)?)$/i.exec(v.trim())
-	return m ? Number(m[1]) : null
+async function fetchBalance(session: DesktopSession) {
+	const res = await endpointFetch(`${session.endpoint}/billing/meter/get-user-resource-summary`, {
+		method: "POST",
+		headers: { ...buildHeaders(session, ""), Authorization: `Bearer ${session.access}` },
+		body: "{}",
+		redirect: "error",
+		signal: AbortSignal.timeout(8000),
+	})
+	if (!res.ok) throw Error(`WorkBuddy balance unavailable (HTTP ${res.status})`)
+	return balance(await res.json())
 }
 
 function promoActiveNow(promo: WbPromotion, now = new Date()): boolean {
 	if (!promo?.enabled || !promo?.discount) return false
-	const factor = Number(promo.discount.factor)
+	const factor = promo.discount.factor
 	const discounted = parseCredits(promo.discount.discountedCredits)
-	if (factor !== 0 && discounted !== 0) return false
+	if (factor !== 0 && !(typeof factor === "string" && /^0(?:\.0+)?$/.test(factor)) && discounted !== 0) return false
 	const s = promo.schedule
 	if (!s) return true
 	const from = s.validFrom ? new Date(s.validFrom).getTime() : -Infinity
@@ -568,28 +574,26 @@ function readCatalogCache(): CatalogSnapshot | null {
 	}
 }
 
+async function liveCatalog(session: DesktopSession) {
+	const res = await endpointFetch(`${session.endpoint}${CONFIG_PATH}`, {
+		headers: { ...buildHeaders(session, ""), Accept: "application/json", Authorization: `Bearer ${session.access}` },
+		redirect: "error",
+		signal: AbortSignal.timeout(8000),
+	})
+	if (!res.ok) throw Error(`WorkBuddy catalog unavailable (HTTP ${res.status})`)
+	const body = (await res.json()) as { data?: { models?: WbCatalogModel[]; modelPromotions?: WbPromotion[] } }
+	const entries = body?.data?.models
+	if (!Array.isArray(entries) || !entries.length) throw Error("WorkBuddy returned no models")
+	const models = entries.filter(m => m.supportsToolCall === true && !/^(codewise|hunyuan-image|kling|completion)/.test(m.id))
+	return { models, freeIds: computeFreeIds(models, body.data?.modelPromotions) }
+}
+
 async function fetchCatalog(): Promise<{ models: WbCatalogModel[]; freeIds: string[] }> {
-	if (Date.now() - catalogCache.at < CATALOG_TTL_MS && catalogCache.models.length) {
-		return { models: catalogCache.models, freeIds: catalogCache.freeIds }
-	}
-	// The active account, from whichever source it came, is the catalog's identity
-	// too: promotions are per account and the list must match the one serving.
+	if (Date.now() - catalogCache.at < CATALOG_TTL_MS && catalogCache.models.length) return catalogCache
 	const session = readStoredAuth()
 	try {
-		const res = await endpointFetch(`${session.endpoint}${CONFIG_PATH}`, {
-			headers: { ...buildHeaders(session, ""), Accept: "application/json", Authorization: `Bearer ${session.access}` },
-			signal: AbortSignal.timeout(8000),
-		})
-		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const body = (await res.json()) as { data?: { models?: WbCatalogModel[]; modelPromotions?: WbPromotion[] } }
-		const models = body?.data?.models
-		if (!Array.isArray(models) || models.length === 0) throw new Error("catalog returned no models")
-		const freeIds = computeFreeIds(models, body?.data?.modelPromotions)
-		catalogCache = {
-			at: Date.now(),
-			models: models.filter(m => m.supportsToolCall !== false && !/^(codewise|hunyuan-image|kling|completion)/.test(m.id)),
-			freeIds,
-		}
+		const { models, freeIds } = await liveCatalog(session)
+		catalogCache = { at: Date.now(), models, freeIds }
 		writeCatalogCache(catalogCache)
 		return { models: catalogCache.models, freeIds }
 	} catch (error) {
@@ -740,25 +744,28 @@ function toOmpContextWindow(m: WbCatalogModel): number {
 function toOmpModels(catalog: WbCatalogModel[], freeIds: string[]): OmpModelConfig[] {
 	const free = new Set(freeIds)
 	return catalog
-		.filter(m => free.has(m.id))
-		.map(m => {
+		.flatMap((m): OmpModelConfig[] => {
+			const id = listing(m, free.has(m.id))
+			if (!id) return []
 			const thinking = toThinkingConfig(m)
-			return {
-				id: m.id,
-				name: m.name || m.id,
+			return [{
+				id,
+				name: `${m.name || m.id} [${id === m.id ? "free" : m.credits}]`,
 				api: CUSTOM_API,
 				// The catalog's own capability flag; the app gates its thinking toggle on it too.
 				reasoning: m.supportsReasoning === true,
 				...(thinking ? { thinking } : {}),
-				input: isVisionModel(m) ? (["text", "image"] as const) : (["text"] as const),
+				input: isVisionModel(m) ? ["text", "image"] : ["text"],
+				// OMP costs are USD per million tokens, not WorkBuddy credit factors.
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: toOmpContextWindow(m),
 				maxTokens: m.maxOutputTokens ?? 64000,
-			}
+				compat: WB_COMPAT,
+			}]
 		})
 }
 
-async function listFreeModels(): Promise<OmpModelConfig[]> {
+async function listChatModels(): Promise<OmpModelConfig[]> {
 	const { models, freeIds } = await fetchCatalog()
 	return toOmpModels(models, freeIds)
 }
@@ -890,7 +897,7 @@ function makeStreamSimple(): StreamSimpleFn {
 		void (async () => {
 			let candidates: DesktopSession[]
 			try {
-				candidates = requestAccounts()
+				candidates = model.id.startsWith("credits-") ? [readStoredAuth()] : requestAccounts()
 			} catch (error) {
 				stream.push({
 					type: "error",
@@ -928,7 +935,10 @@ function makeStreamSimple(): StreamSimpleFn {
 						continue
 					}
 
-					const upstreamHeaders = buildHeaders(session, model.id)
+					// Never authorize a charge with a stale picker or a different account's promotion.
+					const { models, freeIds } = await liveCatalog(session)
+					const upstreamId = await authorize(model.id, models, freeIds, () => fetchBalance(session))
+					const upstreamHeaders = buildHeaders(session, upstreamId)
 					upstreamHeaders.Authorization = `Bearer ${session.access}`
 
 					const wbCompat = {
@@ -938,6 +948,7 @@ function makeStreamSimple(): StreamSimpleFn {
 					}
 					const pipeModel = {
 						...model,
+						id: upstreamId,
 						// `compat` may live as a prototype getter on Model — re-attach it
 						// explicitly so the spread doesn't drop it.
 						compat: wbCompat,
@@ -972,6 +983,10 @@ function makeStreamSimple(): StreamSimpleFn {
 					const buffered: unknown[] = []
 					let failover = false
 					for await (const event of inner) {
+						if (upstreamId !== model.id) {
+							const reply = event.type === "done" ? event.message : event.type === "error" ? event.error : event.partial
+							reply.model = model.id
+						}
 						// Error text is the one thing that reaches the user unmodified.
 						if (event.type === "error") event.error.errorMessage = localizeResetTimes(event.error.errorMessage)
 						if (!committed) {
@@ -1008,6 +1023,7 @@ function makeStreamSimple(): StreamSimpleFn {
 						return
 					}
 					lastError = failure
+					if (tried === candidates.length) break
 					warn(
 						`[workbuddy] ${accountLabel(session)} failed locally (${failure.errorMessage ?? "no detail"}); retrying on the next account`,
 					)
@@ -1039,7 +1055,7 @@ export default function workbuddyProviderExtension(pi: ExtensionAPI): void {
 		authHeader: false,
 		fetchDynamicModels: async () => {
 			try {
-				return await listFreeModels()
+				return await listChatModels()
 			} catch (error) {
 				// Startup must not explode when the session file is missing or the
 				// catalog is unreachable — the provider simply has no models until
@@ -1050,26 +1066,31 @@ export default function workbuddyProviderExtension(pi: ExtensionAPI): void {
 		},
 	} as ProviderConfig)
 
+	pi.registerCommand("workbuddy-usage", {
+		description: "Show available, used and frozen WorkBuddy credits for the active account",
+		handler: async (_, ctx) => {
+			try {
+				let session = readStoredAuth()
+				if (session.expiresAt && session.expiresAt - Date.now() < REFRESH_SKEW_MS) {
+					session = (await refreshAuth(session)) ?? session
+				}
+				const { available, used, frozen } = await fetchBalance(session)
+				ctx.ui.notify(`WorkBuddy credits: ${available} available · ${used} used · ${frozen} frozen`, "info")
+			} catch {
+				ctx.ui.notify("Cannot verify WorkBuddy credits. Check /workbuddy-login. Paid requests require a verified balance.", "error")
+			}
+		},
+	})
+
 	pi.registerCommand(REFRESH_COMMAND, {
-		description: "Re-fetch the free WorkBuddy model list (promotions rotate server-side)",
+		description: "Refresh WorkBuddy chat models and credit rates in /model",
 		handler: async (_args, ctx) => {
 			try {
 				catalogCache = { at: 0, models: [], freeIds: [] }
-				const models = await listFreeModels()
-			// `input` is what the composer and omp's image guard read, `thinking`
-			// is what the picker reads. "(no off)" means upstream has no
-			// thinking-off mode — there omp's mandatory `off` chip clamps down.
-			const describe = (m: OmpModelConfig): string => {
-				const vision = m.input.includes("image") ? "vision" : "text"
-				const think = m.thinking
-					? `think ${m.thinking.efforts.join("/")}${m.thinking.requiresEffort ? " (no off)" : " (off available)"}`
-					: m.reasoning
-						? "thinking on/off"
-						: "no thinking"
-				return `${m.id} [${vision}, ${think}]`
-			}
-				const names = models.map(describe).join(", ") || "(none free right now)"
-				ctx.ui.notify(`WorkBuddy free models (${models.length}): ${names}`, "info")
+				await ctx.modelRegistry.refreshProvider(PROVIDER_NAME, "online")
+				const models = await listChatModels()
+				const paid = models.filter(m => m.id.startsWith("credits-")).length
+				ctx.ui.notify(`WorkBuddy: ${models.length - paid} free · ${paid} credit-backed. See /model and /workbuddy-usage.`, "info")
 			} catch (error) {
 				ctx.ui.notify(`WorkBuddy refresh failed: ${error instanceof Error ? error.message : String(error)}`, "error")
 			}
